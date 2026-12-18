@@ -18,7 +18,8 @@ enum Exporter {
         switch kind {
         case .usdz:
             let scene = SCNScene()
-            scene.rootNode.addChildNode(SCNNode(geometry: MeshBuilder.colored(d.mesh, modifier: false)))
+            if let t = d.tex { scene.rootNode.addChildNode(MeshBuilder.texturedNode(d.mesh, t, doubleSided: true)) }
+            else { scene.rootNode.addChildNode(SCNNode(geometry: MeshBuilder.colored(d.mesh))) }
             guard scene.write(to: url, options: nil, delegate: nil, progressHandler: nil) else {
                 throw NSError(domain: "Export", code: 2, userInfo: [NSLocalizedDescriptionKey: "USDZ oluşturulamadı."])
             }

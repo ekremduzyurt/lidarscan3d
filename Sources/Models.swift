@@ -107,6 +107,7 @@ struct ScanData {
     var date: Date
     var mesh: MergedMesh
     var analysis: Analysis
+    var tex: TexSource? = nil
 }
 
 struct ScanMeta: Codable, Identifiable {

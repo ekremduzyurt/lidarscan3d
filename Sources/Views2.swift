@@ -63,7 +63,7 @@ struct ResultView: View {
         }
         .navigationBarTitleDisplayMode(.inline)
         .sheet(item: $share) { ActivityView(items: [$0.url]) }
-        .fullScreenCover(isPresented: $showPreview) { PreviewScreen(mesh: data.mesh) }
+        .fullScreenCover(isPresented: $showPreview) { PreviewScreen(mesh: data.mesh, tex: data.tex) }
         .sheet(isPresented: $showPlan) { NavigationStack { MeasureView(name: data.name, analysis: data.analysis) } }
         .confirmationDialog("Kaydedilmemiş tarama silinsin mi?", isPresented: $askClose, titleVisibility: .visible) {
             Button("Sil ve Çık", role: .destructive) { onClose() }
@@ -84,7 +84,7 @@ struct ResultView: View {
     private func save() {
         busy = true; msg = nil
         let d = data
-        let thumb = d.id == nil ? MeshBuilder.thumbnail(d.mesh) : nil
+        let thumb = d.id == nil ? MeshBuilder.thumbnail(d.mesh, d.tex) : nil
         let plan = d.id == nil ? PlanRenderer.image(d.analysis) : nil
         DispatchQueue.global(qos: .userInitiated).async {
             let id = ScanStore.shared.save(d, thumb: thumb, plan: plan)
@@ -148,8 +148,9 @@ struct ScanDetailView: View {
             guard data == nil else { return }
             DispatchQueue.global(qos: .userInitiated).async {
                 let m = ScanStore.shared.loadMesh(meta.id)
+                let t = ScanStore.shared.loadTex(meta.id)
                 DispatchQueue.main.async {
-                    if let m = m { data = ScanData(id: meta.id, name: meta.name, date: meta.date, mesh: m, analysis: meta.analysis) }
+                    if let m = m { data = ScanData(id: meta.id, name: meta.name, date: meta.date, mesh: m, analysis: meta.analysis, tex: t) }
                     else { failed = true }
                 }
             }

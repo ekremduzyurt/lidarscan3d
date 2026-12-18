@@ -88,12 +88,12 @@ struct ScanFlowView: View {
                             .background(.ultraThinMaterial, in: Circle())
                     }
                     Spacer()
-                    Text("\(model.triangleCount) üçgen · \(model.elapsed / 60):\(String(format: "%02d", model.elapsed % 60))")
+                    Text("\(model.triangleCount) üçgen · \(model.keyframeCount) kare · \(model.elapsed / 60):\(String(format: "%02d", model.elapsed % 60))")
                         .font(.footnote.monospacedDigit()).padding(8)
                         .background(.ultraThinMaterial, in: Capsule())
                 }
                 if model.phase == .scanning {
-                    Text(model.holdMessage ?? "Mavi = taranan yer. Duvar, zemin ve tavanı yavaşça gez.")
+                    Text(model.holdMessage ?? "Çizgi rengi uzaklığı gösterir: kırmızı yakın, yeşil uzak. Duvar, zemin ve tavanı yavaşça gez.")
                         .font(.footnote).multilineTextAlignment(.center).padding(8)
                         .background(model.holdMessage == nil ? AnyShapeStyle(Material.ultraThinMaterial) : AnyShapeStyle(Color.orange.opacity(0.85)), in: Capsule())
                 }
@@ -161,25 +161,39 @@ struct PreviewView: UIViewRepresentable {
 
 struct PreviewScreen: View {
     let mesh: MergedMesh
+    let tex: TexSource?
     @Environment(\.dismiss) private var dismiss
     @State private var scene: SCNScene?
     @State private var ref: SCNView?
-    @State private var saved = false
+    @State private var cull = 0
+    @State private var message: String?
+
+    private var cullTitle: String { ["Tek yüz", "Çift yüz", "Ters yüz"][cull] }
 
     var body: some View {
         ZStack(alignment: .top) {
             if let s = scene { PreviewView(scene: s, viewRef: $ref).ignoresSafeArea() }
             else { ProgressView().tint(.white) }
-            HStack {
-                Button("Görüntüyü Kaydet") {
-                    if let img = ref?.snapshot() { ScanStore.shared.saveImage(img); saved = true }
-                }.buttonStyle(.bordered).tint(.white)
-                Spacer()
-                Button("Kapat") { dismiss() }.buttonStyle(.borderedProminent)
+            VStack(alignment: .leading) {
+                HStack {
+                    Button("Galeriye Kaydet") { saveToGallery() }.buttonStyle(.bordered).tint(.white)
+                    Button(cullTitle) {
+                        cull = (cull + 1) % 3
+                        if let s = scene { MeshBuilder.setCull(s, mode: cull) }
+                    }.buttonStyle(.bordered).tint(.white)
+                    Spacer()
+                    Button("Kapat") { dismiss() }.buttonStyle(.borderedProminent)
+                }
+                if let m = message { Text(m).font(.footnote).foregroundStyle(.white).padding(8).background(Color.black.opacity(0.6), in: Capsule()) }
             }.padding()
         }
         .background(Color.black.ignoresSafeArea())
-        .onAppear { if scene == nil { scene = MeshBuilder.previewScene(mesh) } }
-        .alert("Görüntü Kayıtlı Görseller'e eklendi.", isPresented: $saved) { Button("Tamam", role: .cancel) {} }
+        .onAppear { if scene == nil { scene = MeshBuilder.previewScene(mesh, tex) } }
+    }
+
+    private func saveToGallery() {
+        guard let img = ref?.snapshot() else { message = "Görüntü alınamadı."; return }
+        UIImageWriteToSavedPhotosAlbum(img, nil, nil, nil)
+        message = "Galeriye kaydedildi."
     }
 }

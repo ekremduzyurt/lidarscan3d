@@ -15,6 +15,7 @@ targets:
         UILaunchScreen: {}
         UIRequiredDeviceCapabilities: [arkit]
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        NSPhotoLibraryAddUsageDescription: Tarama görüntüsünü galeriye kaydetmek için gerekli
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
     settings:

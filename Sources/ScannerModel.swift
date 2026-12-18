@@ -6,6 +6,7 @@ final class ScannerModel: NSObject, ObservableObject, ARSCNViewDelegate, ARSessi
     enum Phase { case ready, scanning, paused, analyzing }
     @Published var phase: Phase = .ready
     @Published var triangleCount = 0
+    @Published var keyframeCount = 0
     @Published var elapsed = 0
     @Published var errorMessage: String?
     @Published var holdMessage: String?
@@ -13,16 +14,22 @@ final class ScannerModel: NSObject, ObservableObject, ARSCNViewDelegate, ARSessi
 
     let scnView = ARSCNView(frame: .zero)
     private var anchors: [UUID: ARMeshAnchor] = [:]
-    private var colors: [UUID: [SIMD3<UInt8>]] = [:]
-    private var seen: [UUID: [Bool]] = [:]
-    private let lock = NSLock()
-    private let work = DispatchQueue(label: "colorize", qos: .userInitiated)
+    private var keyframes: [KeyFrame] = []
+    private var nodes: [UUID: SCNNode] = [:]
+    private let nodeLock = NSLock()
+    private let work = DispatchQueue(label: "capture", qos: .userInitiated)
+    private let overlayQ = DispatchQueue(label: "overlay", qos: .userInteractive)
     private var busy = false
-    private var lastColorTime: TimeInterval = 0
+    private var overlayBusy = false
+    private var lastCaptureTime: TimeInterval = 0
+    private var lastOverlayTime: TimeInterval = 0
+    private var camPos = SIMD3<Float>(0, 0, 0)
+    private var maxSharp: Float = 0
     private var prevTransform: simd_float4x4?
     private var prevTime: TimeInterval = 0
     private var timer: Timer?
     private var lastConfig: ARWorldTrackingConfiguration?
+    static let ciContext = CIContext()
 
     override init() {
         super.init()
@@ -34,11 +41,11 @@ final class ScannerModel: NSObject, ObservableObject, ARSCNViewDelegate, ARSessi
 
     static var isSupported: Bool { ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) }
 
-    private var interval: TimeInterval {
+    private var spacing: Float {
         switch UserDefaults.standard.object(forKey: "colorQuality") as? Int ?? 1 {
-        case 0: return 0.5
+        case 0: return 0.35
         case 2: return 0.15
-        default: return 0.3
+        default: return 0.25
         }
     }
 
@@ -51,8 +58,9 @@ final class ScannerModel: NSObject, ObservableObject, ARSCNViewDelegate, ARSessi
         if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) { c.frameSemantics = .sceneDepth }
         c.isAutoFocusEnabled = true
         lastConfig = c
-        anchors.removeAll(); lock.lock(); colors.removeAll(); seen.removeAll(); lock.unlock()
-        triangleCount = 0; elapsed = 0; result = nil
+        anchors.removeAll(); keyframes.removeAll()
+        nodeLock.lock(); nodes.removeAll(); nodeLock.unlock()
+        triangleCount = 0; keyframeCount = 0; elapsed = 0; result = nil; maxSharp = 0
         scnView.session.run(c, options: [.resetTracking, .removeExistingAnchors])
         phase = .scanning; startTimer()
     }
@@ -67,18 +75,18 @@ final class ScannerModel: NSObject, ObservableObject, ARSCNViewDelegate, ARSessi
     func finish() {
         scnView.session.pause(); stopTimer(); phase = .analyzing; holdMessage = nil
         let snap = Array(anchors.values)
-        lock.lock(); let cols = colors; let sn = seen; lock.unlock()
+        let kfs = keyframes
         DispatchQueue.global(qos: .userInitiated).async {
-            let mesh = Self.merge(snap, cols, sn)
+            var mesh = Self.merge(snap)
+            let tex = Texturer.build(&mesh, kfs)
             let an = Analyzer.analyze(mesh)
             DispatchQueue.main.async {
                 if mesh.triangles.count < 200 {
                     self.errorMessage = "Yeterli veri yok. Biraz daha gezip tekrar deneyin."
                     self.phase = .paused; return
                 }
-                self.result = ScanData(id: nil, name: "Oda", date: Date(), mesh: mesh, analysis: an)
-                self.anchors.removeAll()
-                self.lock.lock(); self.colors.removeAll(); self.seen.removeAll(); self.lock.unlock()
+                self.result = ScanData(id: nil, name: "Oda", date: Date(), mesh: mesh, analysis: an, tex: tex)
+                self.anchors.removeAll(); self.keyframes.removeAll()
             }
         }
     }
@@ -88,8 +96,8 @@ final class ScannerModel: NSObject, ObservableObject, ARSCNViewDelegate, ARSessi
         scnView.session.pause()
         scnView.session.delegate = nil
         scnView.delegate = nil
-        anchors.removeAll()
-        lock.lock(); colors.removeAll(); seen.removeAll(); lock.unlock()
+        anchors.removeAll(); keyframes.removeAll()
+        nodeLock.lock(); nodes.removeAll(); nodeLock.unlock()
     }
 
     private func startTimer() {
@@ -98,61 +106,25 @@ final class ScannerModel: NSObject, ObservableObject, ARSCNViewDelegate, ARSessi
     }
     private func stopTimer() { timer?.invalidate(); timer = nil }
 
-    // MARK: Birleştirme + boş köşeleri komşu renklerle doldurma
-    static func merge(_ list: [ARMeshAnchor], _ cols: [UUID: [SIMD3<UInt8>]], _ seen: [UUID: [Bool]]) -> MergedMesh {
+    // MARK: Birleştirme
+    static func merge(_ list: [ARMeshAnchor]) -> MergedMesh {
         var out = MergedMesh()
-        var sum = SIMD3<Int>(0, 0, 0); var cnt = 0
-        var allSeen: [Bool] = []
         for a in list {
             let g = a.geometry
             let n = g.vertices.count
             let base = UInt32(out.vertices.count)
-            var c = cols[a.identifier] ?? []
-            var s = seen[a.identifier] ?? []
-            if c.count != n { c = [SIMD3<UInt8>](repeating: SIMD3<UInt8>(150, 150, 150), count: n) }
-            if s.count != n { s = [Bool](repeating: false, count: n) }
-            let fc = g.faces.count
-            var tris: [SIMD3<UInt32>] = []; tris.reserveCapacity(fc)
-            for i in 0..<fc { tris.append(g.faces.tri(i)) }
-            // Komşu köşelerden renk yay
-            for _ in 0..<10 {
-                var acc = [SIMD3<Int>](repeating: SIMD3<Int>(0, 0, 0), count: n)
-                var num = [Int](repeating: 0, count: n)
-                var changed = false
-                for t in tris {
-                    let v = [Int(t.x), Int(t.y), Int(t.z)]
-                    for k in 0..<3 where s[v[k]] {
-                        for j in 0..<3 where !s[v[j]] {
-                            let col = c[v[k]]
-                            acc[v[j]] &+= SIMD3<Int>(Int(col.x), Int(col.y), Int(col.z)); num[v[j]] += 1
-                        }
-                    }
-                }
-                for i in 0..<n where !s[i] && num[i] > 0 {
-                    let q = acc[i] / num[i]
-                    c[i] = SIMD3<UInt8>(UInt8(q.x), UInt8(q.y), UInt8(q.z)); s[i] = true; changed = true
-                }
-                if !changed { break }
-            }
             for i in 0..<n {
                 let v = g.vertices.vec3(i)
                 let w = a.transform * SIMD4<Float>(v.x, v.y, v.z, 1)
                 out.vertices.append(SIMD3<Float>(w.x, w.y, w.z))
-                out.colors.append(c[i])
-                if s[i] { sum &+= SIMD3<Int>(Int(c[i].x), Int(c[i].y), Int(c[i].z)); cnt += 1 }
+                out.colors.append(SIMD3<UInt8>(150, 150, 150))
             }
-            allSeen += s
+            let fc = g.faces.count
             for i in 0..<fc {
-                let t = tris[i]
+                let t = g.faces.tri(i)
                 out.triangles.append(SIMD3<UInt32>(base + t.x, base + t.y, base + t.z))
                 out.faceClass.append(g.classification?.u8(i) ?? 0)
             }
-        }
-        // Hâlâ boyanmamışlar: genel ortalama renk
-        if cnt > 0 {
-            let q = sum / cnt
-            let avg = SIMD3<UInt8>(UInt8(q.x), UInt8(q.y), UInt8(q.z))
-            for i in 0..<out.colors.count where i < allSeen.count && !allSeen[i] { out.colors[i] = avg }
         }
         return out
     }
@@ -161,13 +133,19 @@ final class ScannerModel: NSObject, ObservableObject, ARSCNViewDelegate, ARSessi
     func session(_ session: ARSession, didAdd list: [ARAnchor]) { track(list) }
     func session(_ session: ARSession, didUpdate list: [ARAnchor]) { track(list) }
     func session(_ session: ARSession, didRemove list: [ARAnchor]) {
-        for a in list { anchors[a.identifier] = nil }
+        nodeLock.lock()
+        for a in list { anchors[a.identifier] = nil; nodes[a.identifier] = nil }
+        nodeLock.unlock()
         recount()
     }
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
         guard phase == .scanning else { return }
-        // Hareket / takip kontrolü: sarsıntılı veya odak dışı karelerde renklendirme bekler
+        let ct = frame.camera.transform.columns.3
+        camPos = SIMD3<Float>(ct.x, ct.y, ct.z)
+        refreshOverlay(frame.timestamp)
+
+        // Hareket / takip kontrolü: sarsıntılıyken kare alınmaz, netleşmesi beklenir
         var steady = frame.camera.trackingState == .normal
         if let p = prevTransform, frame.timestamp > prevTime {
             let dt = Float(frame.timestamp - prevTime)
@@ -180,14 +158,21 @@ final class ScannerModel: NSObject, ObservableObject, ARSCNViewDelegate, ARSessi
         prevTransform = frame.camera.transform; prevTime = frame.timestamp
         let msg: String? = steady ? nil : "Telefonu yavaşlat, netleşmesi bekleniyor…"
         if msg != holdMessage { holdMessage = msg }
-        guard steady, !busy, frame.timestamp - lastColorTime > interval else { return }
+
+        guard steady, !busy, keyframes.count < 80, frame.timestamp - lastCaptureTime > 0.25 else { return }
+        let c2 = frame.camera.transform.columns.2
+        let fwd = -SIMD3<Float>(c2.x, c2.y, c2.z)
+        let sp = spacing
+        for k in keyframes where simd_distance(k.pos, camPos) < sp && simd_dot(k.fwd, fwd) > 0.95 { return }
         busy = true
-        lastColorTime = frame.timestamp
-        let snapshot = Array(anchors.values)
+        lastCaptureTime = frame.timestamp
         work.async { [weak self] in
             guard let self else { return }
-            self.colorize(snapshot, frame: frame)
-            DispatchQueue.main.async { self.busy = false }
+            let k = self.capture(frame)
+            DispatchQueue.main.async {
+                if let k = k { self.keyframes.append(k); self.keyframeCount = self.keyframes.count }
+                self.busy = false
+            }
         }
     }
 
@@ -200,91 +185,97 @@ final class ScannerModel: NSObject, ObservableObject, ARSCNViewDelegate, ARSessi
         triangleCount = anchors.values.reduce(0) { $0 + $1.geometry.faces.count }
     }
 
-    // MARK: Canlı mavi ağ (taranan yerler)
+    // MARK: Canlı tel ağ (uzaklığa göre renkli)
+    private func refreshOverlay(_ t: TimeInterval) {
+        guard !overlayBusy, t - lastOverlayTime > 0.25 else { return }
+        overlayBusy = true; lastOverlayTime = t
+        let cp = camPos
+        let list = anchors.values.filter {
+            let p = $0.transform.columns.3
+            return simd_distance(SIMD3<Float>(p.x, p.y, p.z), cp) < 7
+        }
+        overlayQ.async { [weak self] in
+            guard let self else { return }
+            var pairs: [(SCNNode, SCNGeometry)] = []
+            for a in list {
+                self.nodeLock.lock(); let n = self.nodes[a.identifier]; self.nodeLock.unlock()
+                if let n = n { pairs.append((n, MeshBuilder.overlay(a, cam: cp))) }
+            }
+            DispatchQueue.main.async {
+                for (n, g) in pairs { n.geometry = g }
+                self.overlayBusy = false
+            }
+        }
+    }
+
     func renderer(_ renderer: SCNSceneRenderer, nodeFor anchor: ARAnchor) -> SCNNode? {
         guard let m = anchor as? ARMeshAnchor else { return nil }
-        return SCNNode(geometry: MeshBuilder.overlay(m))
+        let node = SCNNode(geometry: MeshBuilder.overlay(m, cam: camPos))
+        nodeLock.lock(); nodes[m.identifier] = node; nodeLock.unlock()
+        return node
     }
 
     func renderer(_ renderer: SCNSceneRenderer, didUpdate node: SCNNode, for anchor: ARAnchor) {
         guard let m = anchor as? ARMeshAnchor else { return }
-        node.geometry = MeshBuilder.overlay(m)
+        node.geometry = MeshBuilder.overlay(m, cam: camPos)
     }
 
-    // MARK: Kameradan köşe rengi (derinlik doğrulamalı)
-    private func colorize(_ list: [ARMeshAnchor], frame: ARFrame) {
+    // MARK: Net kare yakalama (doku için)
+    private func capture(_ frame: ARFrame) -> KeyFrame? {
         let pb = frame.capturedImage
+        // Netlik ölçümü (Y düzleminde kenar enerjisi)
         CVPixelBufferLockBaseAddress(pb, .readOnly)
-        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
-        guard let yBase = CVPixelBufferGetBaseAddressOfPlane(pb, 0),
-              let cBase = CVPixelBufferGetBaseAddressOfPlane(pb, 1) else { return }
-        let w = CVPixelBufferGetWidthOfPlane(pb, 0)
-        let h = CVPixelBufferGetHeightOfPlane(pb, 0)
-        let yStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0)
-        let cStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1)
-
-        // Derinlik haritası (görünürlük testi)
-        var dBase: UnsafeMutableRawPointer?
-        var dw = 0, dh = 0, dStride = 0
-        let dmap = frame.sceneDepth?.depthMap
-        if let dm = dmap {
-            CVPixelBufferLockBaseAddress(dm, .readOnly)
-            dBase = CVPixelBufferGetBaseAddress(dm)
-            dw = CVPixelBufferGetWidth(dm); dh = CVPixelBufferGetHeight(dm)
-            dStride = CVPixelBufferGetBytesPerRow(dm)
-        }
-        defer { if let dm = dmap { CVPixelBufferUnlockBaseAddress(dm, .readOnly) } }
-
-        let cam = frame.camera
-        let size = cam.imageResolution
-        let view = simd_inverse(cam.transform)
-        let t = cam.transform.columns.3
-        let camPos = SIMD3<Float>(t.x, t.y, t.z)
-
-        for a in list {
-            let g = a.geometry
-            let n = g.vertices.count
-            lock.lock(); var arr = colors[a.identifier]; var sn = seen[a.identifier]; lock.unlock()
-            if arr == nil || arr!.count != n { arr = [SIMD3<UInt8>](repeating: SIMD3<UInt8>(150, 150, 150), count: n) }
-            if sn == nil || sn!.count != n { sn = [Bool](repeating: false, count: n) }
-            let c0 = a.transform.columns.0, c1 = a.transform.columns.1, c2 = a.transform.columns.2
-            let rot = simd_float3x3(SIMD3<Float>(c0.x, c0.y, c0.z), SIMD3<Float>(c1.x, c1.y, c1.z), SIMD3<Float>(c2.x, c2.y, c2.z))
-
-            for i in 0..<n {
-                let v = g.vertices.vec3(i)
-                let wp4 = a.transform * SIMD4<Float>(v.x, v.y, v.z, 1)
-                let wp = SIMD3<Float>(wp4.x, wp4.y, wp4.z)
-                let toCam = camPos - wp
-                let dist = simd_length(toCam)
-                if dist < 0.15 || dist > 5 { continue }
-                let nw = simd_normalize(rot * g.normals.vec3(i))
-                if abs(simd_dot(nw, toCam / dist)) < 0.2 { continue }
-                let cz = -(view * wp4).z
-                if cz < 0.1 { continue }
-                let pt = cam.projectPoint(wp, orientation: .landscapeRight, viewportSize: size)
-                let px = Int(pt.x), py = Int(pt.y)
-                if px < 4 || py < 4 || px >= w - 4 || py >= h - 4 { continue }
-
-                if let db = dBase, dw > 0, dh > 0 {
-                    let dx = min(dw - 1, px * dw / w), dy = min(dh - 1, py * dh / h)
-                    let d = db.load(fromByteOffset: dy * dStride + dx * 4, as: Float32.self)
-                    if d > 0 && abs(d - cz) > 0.12 + 0.05 * cz { continue }   // başka yüzeyin arkasında
+        var sharp: Float = 0
+        if let yb = CVPixelBufferGetBaseAddressOfPlane(pb, 0) {
+            let w = CVPixelBufferGetWidthOfPlane(pb, 0), h = CVPixelBufferGetHeightOfPlane(pb, 0)
+            let st = CVPixelBufferGetBytesPerRowOfPlane(pb, 0)
+            var sum: Float = 0; var n: Float = 0
+            var y = h / 4
+            while y < h * 3 / 4 - 4 {
+                var x = w / 4
+                while x < w * 3 / 4 - 4 {
+                    let a = Float(yb.load(fromByteOffset: y * st + x, as: UInt8.self))
+                    let b = Float(yb.load(fromByteOffset: y * st + x + 3, as: UInt8.self))
+                    let c = Float(yb.load(fromByteOffset: (y + 3) * st + x, as: UInt8.self))
+                    sum += abs(a - b) + abs(a - c); n += 1
+                    x += 6
                 }
-
-                let yv = Float(yBase.load(fromByteOffset: py * yStride + px, as: UInt8.self)) - 16
-                let off = (py / 2) * cStride + (px / 2) * 2
-                let cb = Float(cBase.load(fromByteOffset: off, as: UInt8.self)) - 128
-                let cr = Float(cBase.load(fromByteOffset: off + 1, as: UInt8.self)) - 128
-                let r = 1.164 * yv + 1.596 * cr
-                let gg = 1.164 * yv - 0.392 * cb - 0.813 * cr
-                let b = 1.164 * yv + 2.017 * cb
-                let nc = SIMD3<UInt8>(UInt8(max(0, min(255, r))), UInt8(max(0, min(255, gg))), UInt8(max(0, min(255, b))))
-                if sn![i] {
-                    let o = arr![i]
-                    arr![i] = SIMD3<UInt8>(UInt8((Int(o.x) + Int(nc.x)) / 2), UInt8((Int(o.y) + Int(nc.y)) / 2), UInt8((Int(o.z) + Int(nc.z)) / 2))
-                } else { arr![i] = nc; sn![i] = true }
+                y += 6
             }
-            lock.lock(); colors[a.identifier] = arr; seen[a.identifier] = sn; lock.unlock()
+            sharp = n > 0 ? sum / n : 0
         }
+        CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+        maxSharp = max(maxSharp * 0.995, sharp)
+        if sharp < maxSharp * 0.55 { return nil }   // bulanık kare: bekle
+
+        let w = CVPixelBufferGetWidth(pb)
+        let ci = CIImage(cvPixelBuffer: pb)
+        let sc = 720 / CGFloat(w)
+        let small = ci.transformed(by: CGAffineTransform(scaleX: sc, y: sc))
+        guard let cg = Self.ciContext.createCGImage(small, from: small.extent),
+              let jpeg = UIImage(cgImage: cg).jpegData(compressionQuality: 0.6) else { return nil }
+
+        var depth: [Float] = []; var dw = 0, dh = 0
+        if let dm = frame.sceneDepth?.depthMap {
+            CVPixelBufferLockBaseAddress(dm, .readOnly)
+            if let base = CVPixelBufferGetBaseAddress(dm) {
+                dw = CVPixelBufferGetWidth(dm); dh = CVPixelBufferGetHeight(dm)
+                let bpr = CVPixelBufferGetBytesPerRow(dm)
+                depth = [Float](repeating: 0, count: dw * dh)
+                for yy in 0..<dh {
+                    let row = base.advanced(by: yy * bpr).assumingMemoryBound(to: Float32.self)
+                    for xx in 0..<dw { depth[yy * dw + xx] = row[xx] }
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(dm, .readOnly)
+        }
+        let K = frame.camera.intrinsics
+        let t = frame.camera.transform
+        let c3 = t.columns.3, c2 = t.columns.2
+        return KeyFrame(jpeg: jpeg, view: simd_inverse(t),
+                        pos: SIMD3<Float>(c3.x, c3.y, c3.z), fwd: -SIMD3<Float>(c2.x, c2.y, c2.z),
+                        fx: K[0][0], fy: K[1][1], cx: K[2][0], cy: K[2][1],
+                        w: Float(frame.camera.imageResolution.width), h: Float(frame.camera.imageResolution.height),
+                        depth: depth, dw: dw, dh: dh)
     }
 }

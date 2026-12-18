@@ -50,6 +50,10 @@ final class ScanStore: ObservableObject {
         if let data = try? JSONEncoder().encode(meta) { try? data.write(to: folder.appendingPathComponent("meta.json")) }
         if d.id == nil {
             try? d.mesh.encoded().write(to: folder.appendingPathComponent("mesh.bin"))
+            if let t = d.tex {
+                try? t.encoded().write(to: folder.appendingPathComponent("tex.bin"))
+                for (i, img) in t.images.enumerated() { try? img.write(to: folder.appendingPathComponent("tex_\(i).jpg")) }
+            }
             if let j = thumb?.jpegData(compressionQuality: 0.7) { try? j.write(to: thumbURL(id)) }
             if let p = plan?.pngData() { try? p.write(to: imagesDir.appendingPathComponent("plan_\(id).png")) }
         }
@@ -60,6 +64,14 @@ final class ScanStore: ObservableObject {
     func loadMesh(_ id: String) -> MergedMesh? {
         guard let d = try? Data(contentsOf: dir(id).appendingPathComponent("mesh.bin")) else { return nil }
         return MergedMesh.decode(d)
+    }
+
+    func loadTex(_ id: String) -> TexSource? {
+        guard let g = try? Data(contentsOf: dir(id).appendingPathComponent("tex.bin")) else { return nil }
+        var imgs: [Data] = []
+        var i = 0
+        while let d = try? Data(contentsOf: dir(id).appendingPathComponent("tex_\(i).jpg")) { imgs.append(d); i += 1 }
+        return TexSource.decode(g, images: imgs)
     }
 
     func saveImage(_ img: UIImage) {
