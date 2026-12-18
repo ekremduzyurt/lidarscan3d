@@ -125,7 +125,7 @@ enum MeshBuilder {
             if k >= 0, k < t.images.count, let img = UIImage(data: t.images[k]) {
                 mat.diffuse.contents = img
                 mat.diffuse.wrapS = .clamp; mat.diffuse.wrapT = .clamp
-                mat.diffuse.minificationFilter = .linear; mat.diffuse.magnificationFilter = .linear
+                mat.diffuse.mipFilter = .linear; mat.diffuse.minificationFilter = .linear; mat.diffuse.magnificationFilter = .linear
             } else {
                 mat.diffuse.contents = UIColor(white: 0.55, alpha: 1)
             }

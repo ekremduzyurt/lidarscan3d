@@ -113,15 +113,23 @@ final class ScannerModel: NSObject, ObservableObject, ARSCNViewDelegate, ARSessi
             let g = a.geometry
             let n = g.vertices.count
             let base = UInt32(out.vertices.count)
+            let c0 = a.transform.columns.0, c1 = a.transform.columns.1, c2 = a.transform.columns.2
+            let rot = simd_float3x3(SIMD3<Float>(c0.x, c0.y, c0.z), SIMD3<Float>(c1.x, c1.y, c1.z), SIMD3<Float>(c2.x, c2.y, c2.z))
+            var wn = [SIMD3<Float>](); wn.reserveCapacity(n)
             for i in 0..<n {
                 let v = g.vertices.vec3(i)
                 let w = a.transform * SIMD4<Float>(v.x, v.y, v.z, 1)
                 out.vertices.append(SIMD3<Float>(w.x, w.y, w.z))
                 out.colors.append(SIMD3<UInt8>(150, 150, 150))
+                wn.append(rot * g.normals.vec3(i))
             }
             let fc = g.faces.count
             for i in 0..<fc {
-                let t = g.faces.tri(i)
+                var t = g.faces.tri(i)
+                let pa = out.vertices[Int(base + t.x)], pb = out.vertices[Int(base + t.y)], pc = out.vertices[Int(base + t.z)]
+                let cr = simd_cross(pb - pa, pc - pa)
+                let avg = wn[Int(t.x)] + wn[Int(t.y)] + wn[Int(t.z)]
+                if simd_dot(cr, avg) < 0 { let tmp = t.y; t.y = t.z; t.z = tmp }   // tutarlı sarım: yüzler tarayıcıya bakar
                 out.triangles.append(SIMD3<UInt32>(base + t.x, base + t.y, base + t.z))
                 out.faceClass.append(g.classification?.u8(i) ?? 0)
             }
@@ -159,7 +167,7 @@ final class ScannerModel: NSObject, ObservableObject, ARSCNViewDelegate, ARSessi
         let msg: String? = steady ? nil : "Telefonu yavaşlat, netleşmesi bekleniyor…"
         if msg != holdMessage { holdMessage = msg }
 
-        guard steady, !busy, keyframes.count < 80, frame.timestamp - lastCaptureTime > 0.25 else { return }
+        guard steady, !busy, keyframes.count < 60, frame.timestamp - lastCaptureTime > 0.25 else { return }
         let c2 = frame.camera.transform.columns.2
         let fwd = -SIMD3<Float>(c2.x, c2.y, c2.z)
         let sp = spacing
@@ -250,10 +258,10 @@ final class ScannerModel: NSObject, ObservableObject, ARSCNViewDelegate, ARSessi
 
         let w = CVPixelBufferGetWidth(pb)
         let ci = CIImage(cvPixelBuffer: pb)
-        let sc = 720 / CGFloat(w)
+        let sc = 1024 / CGFloat(w)
         let small = ci.transformed(by: CGAffineTransform(scaleX: sc, y: sc))
         guard let cg = Self.ciContext.createCGImage(small, from: small.extent),
-              let jpeg = UIImage(cgImage: cg).jpegData(compressionQuality: 0.6) else { return nil }
+              let jpeg = UIImage(cgImage: cg).jpegData(compressionQuality: 0.7) else { return nil }
 
         var depth: [Float] = []; var dw = 0, dh = 0
         if let dm = frame.sceneDepth?.depthMap {
