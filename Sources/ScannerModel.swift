@@ -1,6 +1,7 @@
 import ARKit
 import SceneKit
 import Combine
+import UIKit
 
 final class ScannerModel: NSObject, ObservableObject, ARSCNViewDelegate, ARSessionDelegate {
     enum Phase { case ready, scanning, paused, analyzing }
@@ -11,6 +12,14 @@ final class ScannerModel: NSObject, ObservableObject, ARSCNViewDelegate, ARSessi
     @Published var errorMessage: String?
     @Published var holdMessage: String?
     @Published var result: ScanData?
+    @Published var objCenter: SIMD3<Float>?      // nesne modu: seçilen nesnenin dünya konumu
+    @Published var objRadius: Float = 0.30       // nesne modu: alınacak alanın yarıçapı (m)
+    @Published var objSides = 0                  // nesne modu: 12 yönden kaçı tarandı
+    @Published var objTop = false                // nesne modu: üstten görüntü alındı mı
+    private var objSectors = Set<Int>()
+    private var lastHaptic: TimeInterval = 0
+    let mode: ScanMode
+    private var objNode: SCNNode?
 
     let scnView = ARSCNView(frame: .zero)
     private var anchors: [UUID: ARMeshAnchor] = [:]
@@ -24,14 +33,14 @@ final class ScannerModel: NSObject, ObservableObject, ARSCNViewDelegate, ARSessi
     private var lastCaptureTime: TimeInterval = 0
     private var lastOverlayTime: TimeInterval = 0
     private var camPos = SIMD3<Float>(0, 0, 0)
-    private var maxSharp: Float = 0
     private var prevTransform: simd_float4x4?
     private var prevTime: TimeInterval = 0
     private var timer: Timer?
     private var lastConfig: ARWorldTrackingConfiguration?
     static let ciContext = CIContext()
 
-    override init() {
+    init(mode: ScanMode = .room) {
+        self.mode = mode
         super.init()
         scnView.scene = SCNScene()
         scnView.delegate = self
@@ -60,7 +69,9 @@ final class ScannerModel: NSObject, ObservableObject, ARSCNViewDelegate, ARSessi
         lastConfig = c
         anchors.removeAll(); keyframes.removeAll()
         nodeLock.lock(); nodes.removeAll(); nodeLock.unlock()
-        triangleCount = 0; keyframeCount = 0; elapsed = 0; result = nil; maxSharp = 0
+        triangleCount = 0; keyframeCount = 0; elapsed = 0; result = nil
+        objCenter = nil; updateObjNode()
+        objSectors.removeAll(); objSides = 0; objTop = false
         scnView.session.run(c, options: [.resetTracking, .removeExistingAnchors])
         phase = .scanning; startTimer()
     }
@@ -74,21 +85,144 @@ final class ScannerModel: NSObject, ObservableObject, ARSCNViewDelegate, ARSessi
 
     func finish() {
         scnView.session.pause(); stopTimer(); phase = .analyzing; holdMessage = nil
-        let snap = Array(anchors.values)
+        var snap = Array(anchors.values)
         let kfs = keyframes
+        let mode = self.mode, center = objCenter, radius = objRadius
+        let sides = objSides, top = objTop
+        if mode == .object, let c = center {
+            snap = snap.filter {
+                let p = $0.transform.columns.3
+                return simd_distance(SIMD3<Float>(p.x, p.y, p.z), c) < 4
+            }
+        }
+        let list = snap
         DispatchQueue.global(qos: .userInitiated).async {
-            var mesh = Self.merge(snap)
-            let tex = Texturer.build(&mesh, kfs)
-            let an = Analyzer.analyze(mesh)
+            var mesh = Self.merge(list)
+            var tex: TexSource?
+            var an: Analysis
+            if mode == .object {
+                guard let c = center, let cr = ObjectCropper.crop(mesh, center: c, radius: radius) else {
+                    DispatchQueue.main.async {
+                        self.errorMessage = "Nesne ayıklanamadı. Nesneyi seçip etrafında yavaşça dönerek tekrar deneyin."
+                        self.phase = .paused
+                    }
+                    return
+                }
+                mesh = cr.mesh
+                an = ObjectCropper.analysis(mesh, supportY: cr.supportY, supportFound: cr.supportFound)
+                Texturer.depthTolScale = 0.3
+                tex = Texturer.build(&mesh, kfs)
+                Texturer.depthTolScale = 1
+            } else {
+                an = Analyzer.analyze(mesh)                              // ölçüler ham ağdan hesaplanır
+                mesh = MeshCleanup.dropIslands(mesh, minArea: 0.15)      // havada asılı kırıntıları at
+                tex = Texturer.build(&mesh, kfs)
+            }
+            // Kalite raporu
+            var warns = an.warnings ?? []
+            let total = max(1, mesh.triangles.count)
+            var cov: Float = 0
+            if let t = tex { cov = Float(t.triKF.filter { $0 >= 0 }.count) / Float(total) }
+            if cov < 0.6 {
+                warns.append("Yüzeylerin yaklaşık %\(Int((1 - cov) * 100))'i dokusuz (gri) kaldı. Işığı artırın, daha yavaş ve daha çok açıdan tarayın.")
+            }
+            if kfs.count < (mode == .object ? 6 : 10) {
+                warns.append("Yalnızca \(kfs.count) renk karesi alındı: renk kalitesi düşük olabilir. Daha yavaş gezip tekrar tarayın.")
+            }
+            if mode == .object {
+                if sides < 8 { warns.append("Nesnenin yalnızca \(sides)/12 yönü tarandı: eksik yüzeyler boş kalabilir.") }
+                if !top { warns.append("Üst yüzey taranmadı: nesnenin üstünden de geçin.") }
+            }
+            an.texCoverage = cov
+            an.keyframes = kfs.count
+            an.warnings = warns.isEmpty ? nil : warns
+            let finalMesh = mesh
+            let finalTex = tex
+            let finalAn = an
             DispatchQueue.main.async {
-                if mesh.triangles.count < 200 {
+                if finalMesh.triangles.count < (mode == .object ? 30 : 200) {
                     self.errorMessage = "Yeterli veri yok. Biraz daha gezip tekrar deneyin."
                     self.phase = .paused; return
                 }
-                self.result = ScanData(id: nil, name: "Oda", date: Date(), mesh: mesh, analysis: an, tex: tex)
+                self.result = ScanData(id: nil, name: mode == .object ? "Nesne" : "Oda", date: Date(),
+                                       mesh: finalMesh, analysis: finalAn, tex: finalTex)
                 self.anchors.removeAll(); self.keyframes.removeAll()
             }
         }
+    }
+
+    // MARK: Nesne seçimi (yalnızca nesne modu)
+    func setRadius(_ r: Float) {
+        objRadius = r
+        updateObjNode()
+    }
+
+    /// Ekranın ortasındaki noktayı tarama ağında bulur ve nesnenin konumu olarak işaretler.
+    func pickObject() {
+        guard mode == .object, let frame = scnView.session.currentFrame else { return }
+        let t = frame.camera.transform
+        let o = SIMD3<Float>(t.columns.3.x, t.columns.3.y, t.columns.3.z)
+        let f = -SIMD3<Float>(t.columns.2.x, t.columns.2.y, t.columns.2.z)
+        let snap = Array(anchors.values)
+        errorMessage = nil
+        work.async { [weak self] in
+            let m = Self.merge(snap)
+            var best = Float.greatestFiniteMagnitude
+            for tri in m.triangles {
+                if let d = Self.rayHit(o, f, m.vertices[Int(tri.x)], m.vertices[Int(tri.y)], m.vertices[Int(tri.z)]), d < best {
+                    best = d
+                }
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if best < 3 {
+                    self.objCenter = o + f * best
+                    self.keyframes.removeAll(); self.keyframeCount = 0
+                    self.objSectors.removeAll(); self.objSides = 0; self.objTop = false
+                    self.errorMessage = nil
+                    self.updateObjNode()
+                } else {
+                    self.errorMessage = "Nesne bulunamadı. Nesneye yaklaşıp ekranın ortasına alın."
+                }
+            }
+        }
+    }
+
+    static func rayHit(_ o: SIMD3<Float>, _ d: SIMD3<Float>, _ a: SIMD3<Float>, _ b: SIMD3<Float>, _ c: SIMD3<Float>) -> Float? {
+        let e1 = b - a, e2 = c - a
+        let p = simd_cross(d, e2)
+        let det = simd_dot(e1, p)
+        if abs(det) < 1e-8 { return nil }
+        let inv = 1 / det
+        let s = o - a
+        let u = simd_dot(s, p) * inv
+        if u < 0 || u > 1 { return nil }
+        let q = simd_cross(s, e1)
+        let v = simd_dot(d, q) * inv
+        if v < 0 || u + v > 1 { return nil }
+        let t = simd_dot(e2, q) * inv
+        return t > 0.05 ? t : nil
+    }
+
+    /// Alınacak alanı gösteren sarı halkalar.
+    private func updateObjNode() {
+        objNode?.removeFromParentNode()
+        objNode = nil
+        guard mode == .object, let c = objCenter else { return }
+        let root = SCNNode()
+        for dy: Float in [-0.3, 0, 0.3] {
+            let ring = SCNTorus(ringRadius: CGFloat(objRadius), pipeRadius: 0.004)
+            let mat = SCNMaterial()
+            mat.diffuse.contents = UIColor.yellow
+            mat.lightingModel = .constant
+            ring.materials = [mat]
+            let n = SCNNode(geometry: ring)
+            n.position = SCNVector3(0, dy, 0)
+            root.addChildNode(n)
+        }
+        root.position = SCNVector3(c.x, c.y, c.z)
+        scnView.scene?.rootNode.addChildNode(root)
+        objNode = root
     }
 
     func teardown() {
@@ -96,6 +230,7 @@ final class ScannerModel: NSObject, ObservableObject, ARSCNViewDelegate, ARSessi
         scnView.session.pause()
         scnView.session.delegate = nil
         scnView.delegate = nil
+        objNode?.removeFromParentNode(); objNode = nil
         anchors.removeAll(); keyframes.removeAll()
         nodeLock.lock(); nodes.removeAll(); nodeLock.unlock()
     }
@@ -128,6 +263,8 @@ final class ScannerModel: NSObject, ObservableObject, ARSCNViewDelegate, ARSessi
                 var t = g.faces.tri(i)
                 let pa = out.vertices[Int(base + t.x)], pb = out.vertices[Int(base + t.y)], pc = out.vertices[Int(base + t.z)]
                 let cr = simd_cross(pb - pa, pc - pa)
+                let maxE = max(simd_length(pb - pa), max(simd_length(pc - pb), simd_length(pa - pc)))
+                if maxE > 0.12 && 0.5 * simd_length(cr) < 0.03 * maxE * maxE { continue }   // ince uzun köprü üçgeni: dokuyu çizgi gibi çeker
                 let avg = wn[Int(t.x)] + wn[Int(t.y)] + wn[Int(t.z)]
                 if simd_dot(cr, avg) < 0 { let tmp = t.y; t.y = t.z; t.z = tmp }   // tutarlı sarım: yüzler tarayıcıya bakar
                 out.triangles.append(SIMD3<UInt32>(base + t.x, base + t.y, base + t.z))
@@ -153,35 +290,102 @@ final class ScannerModel: NSObject, ObservableObject, ARSCNViewDelegate, ARSessi
         camPos = SIMD3<Float>(ct.x, ct.y, ct.z)
         refreshOverlay(frame.timestamp)
 
-        // Hareket / takip kontrolü: sarsıntılıyken kare alınmaz, netleşmesi beklenir
+        // Hareket bulanıklığı kontrolü: (dönme + yanal hız) × pozlama süresi × odak uzaklığı ≈ görüntüdeki kayma (piksel).
+        // Loş odada pozlama uzar, bu yüzden daha yavaş gezmek gerekir.
         var steady = frame.camera.trackingState == .normal
+        var blurry = false
         if let p = prevTransform, frame.timestamp > prevTime {
             let dt = Float(frame.timestamp - prevTime)
             let t0 = p.columns.3, t1 = frame.camera.transform.columns.3
             let lin = simd_length(SIMD3<Float>(t1.x - t0.x, t1.y - t0.y, t1.z - t0.z)) / dt
             let q0 = simd_quatf(p), q1 = simd_quatf(frame.camera.transform)
             let ang = 2 * acos(min(1, abs(simd_dot(q0.vector, q1.vector)))) / dt
-            if lin > 0.35 || ang > 0.7 { steady = false }
+            let exposure = Float(max(frame.camera.exposureDuration, 1.0 / 120.0))
+            let fx = frame.camera.intrinsics[0][0]
+            let blurPx = (ang + lin / 1.5) * exposure * fx
+            if blurPx > 4.0 { steady = false; blurry = true }
         }
         prevTransform = frame.camera.transform; prevTime = frame.timestamp
-        let msg: String? = steady ? nil : "Telefonu yavaşlat, netleşmesi bekleniyor…"
-        if msg != holdMessage { holdMessage = msg }
+        let warn = liveWarning(frame, blurry: blurry)
+        if let w = warn, w.1 { steady = false }
+        let msg: String? = warn?.0
+        if msg != holdMessage {
+            holdMessage = msg
+            if msg != nil && frame.timestamp - lastHaptic > 4 {
+                lastHaptic = frame.timestamp
+                UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            }
+        }
 
-        guard steady, !busy, keyframes.count < 60, frame.timestamp - lastCaptureTime > 0.25 else { return }
+        guard steady, !busy, keyframes.count < 160, frame.timestamp - lastCaptureTime > 0.25 else { return }
         let c2 = frame.camera.transform.columns.2
         let fwd = -SIMD3<Float>(c2.x, c2.y, c2.z)
-        let sp = spacing
-        for k in keyframes where simd_distance(k.pos, camPos) < sp && simd_dot(k.fwd, fwd) > 0.95 { return }
+        var sp = spacing
+        var cosLimit: Float = 0.95
+        if mode == .object {
+            // Yalnızca nesneye bakan, yakın ve sık aralıklı kareler alınır
+            guard let oc = objCenter else { return }
+            let toC = oc - camPos
+            let dist = simd_length(toC)
+            if dist < 0.15 || dist > 2.0 || simd_dot(toC / dist, fwd) < 0.85 { return }
+            sp = spacing * 0.4
+            cosLimit = 0.97
+        }
+        for k in keyframes where simd_distance(k.pos, camPos) < sp && simd_dot(k.fwd, fwd) > cosLimit { return }
         busy = true
         lastCaptureTime = frame.timestamp
         work.async { [weak self] in
             guard let self else { return }
             let k = self.capture(frame)
             DispatchQueue.main.async {
-                if let k = k { self.keyframes.append(k); self.keyframeCount = self.keyframes.count }
+                if let k = k { self.keyframes.append(k); self.keyframeCount = self.keyframes.count; self.noteCoverage(k.pos) }
                 self.busy = false
             }
         }
+    }
+
+    /// Canlı uyarı: sorunu ve ne yapılacağını söyler. İkinci değer true ise kare alımı durur.
+    private func liveWarning(_ frame: ARFrame, blurry: Bool) -> (String, Bool)? {
+        switch frame.camera.trackingState {
+        case .notAvailable:
+            return ("Takip kaybedildi. Bekleyin, telefonu sabit tutun.", true)
+        case .limited(let reason):
+            switch reason {
+            case .initializing: return ("Başlatılıyor… Bekleyin, telefonu yavaşça hareket ettirin.", true)
+            case .relocalizing: return ("Konum aranıyor. Bekleyin ve daha önce taranan yere bakın.", true)
+            case .excessiveMotion: return ("Çok hızlı hareket. Yavaşlayın.", true)
+            case .insufficientFeatures: return ("Yüzey çok düz veya karanlık. Dokulu bir yere bakın, ışığı artırın.", true)
+            @unknown default: return ("Takip zayıf. Bekleyin.", true)
+            }
+        case .normal:
+            break
+        }
+        if blurry { return ("Telefonu yavaşlat: kare bulanık. Netleşmesi bekleniyor…", true) }
+        let dark = frame.camera.exposureDuration > 0.04 || (frame.lightEstimate?.ambientIntensity ?? 1000) < 150
+        if dark { return ("Işık yetersiz: ışığı artırın. Renk ve netlik bozulur.", false) }
+        if (frame.lightEstimate?.ambientIntensity ?? 1000) > 2500 {
+            return ("Çok parlak: pencereye veya lambaya doğrudan bakmayın.", false)
+        }
+        if mode == .object, let oc = objCenter {
+            let d = simd_distance(camPos, oc)
+            if d < 0.2 { return ("Nesneye çok yakın: biraz uzaklaşın, odak bozulur.", false) }
+            if d > 1.5 { return ("Nesneden uzaksınız: yaklaşın.", false) }
+        }
+        return nil
+    }
+
+    /// Nesne modunda hangi yönlerden kare alındığını izler (12 dilim + üst).
+    private func noteCoverage(_ p: SIMD3<Float>) {
+        guard mode == .object, let c = objCenter else { return }
+        let dx = p.x - c.x, dz = p.z - c.z, dy = p.y - c.y
+        let h = hypot(dx, dz)
+        let elev = atan2(dy, max(h, 0.01))
+        if elev > 0.87 { objTop = true }                       // ≈ 50° üstten
+        if elev < 1.2 {
+            let az = atan2(dz, dx) + Float.pi
+            objSectors.insert(min(11, Int(az / (2 * Float.pi) * 12)))
+        }
+        objSides = objSectors.count
     }
 
     private func track(_ list: [ARAnchor]) {
@@ -231,31 +435,6 @@ final class ScannerModel: NSObject, ObservableObject, ARSCNViewDelegate, ARSessi
     // MARK: Net kare yakalama (doku için)
     private func capture(_ frame: ARFrame) -> KeyFrame? {
         let pb = frame.capturedImage
-        // Netlik ölçümü (Y düzleminde kenar enerjisi)
-        CVPixelBufferLockBaseAddress(pb, .readOnly)
-        var sharp: Float = 0
-        if let yb = CVPixelBufferGetBaseAddressOfPlane(pb, 0) {
-            let w = CVPixelBufferGetWidthOfPlane(pb, 0), h = CVPixelBufferGetHeightOfPlane(pb, 0)
-            let st = CVPixelBufferGetBytesPerRowOfPlane(pb, 0)
-            var sum: Float = 0; var n: Float = 0
-            var y = h / 4
-            while y < h * 3 / 4 - 4 {
-                var x = w / 4
-                while x < w * 3 / 4 - 4 {
-                    let a = Float(yb.load(fromByteOffset: y * st + x, as: UInt8.self))
-                    let b = Float(yb.load(fromByteOffset: y * st + x + 3, as: UInt8.self))
-                    let c = Float(yb.load(fromByteOffset: (y + 3) * st + x, as: UInt8.self))
-                    sum += abs(a - b) + abs(a - c); n += 1
-                    x += 6
-                }
-                y += 6
-            }
-            sharp = n > 0 ? sum / n : 0
-        }
-        CVPixelBufferUnlockBaseAddress(pb, .readOnly)
-        maxSharp = max(maxSharp * 0.995, sharp)
-        if sharp < maxSharp * 0.55 { return nil }   // bulanık kare: bekle
-
         let w = CVPixelBufferGetWidth(pb)
         let ci = CIImage(cvPixelBuffer: pb)
         let sc = 1024 / CGFloat(w)

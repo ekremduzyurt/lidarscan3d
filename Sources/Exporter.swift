@@ -88,7 +88,7 @@ enum Exporter {
         func line(_ x1: Float, _ y1: Float, _ x2: Float, _ y2: Float, _ layer: String) {
             o += "0\nLINE\n8\n\(layer)\n10\n\(f(x1 * s))\n20\n\(f(-y1 * s))\n30\n0.0\n11\n\(f(x2 * s))\n21\n\(f(-y2 * s))\n31\n0.0\n"
         }
-        for w in a.walls { line(w.x1, w.y1, w.x2, w.y2, "DUVAR") }
+        for w in a.walls { line(w.x1, w.y1, w.x2, w.y2, a.isObject ? "NESNE" : "DUVAR") }
         for w in a.doors { line(w.x1, w.y1, w.x2, w.y2, "KAPI") }
         for w in a.windows { line(w.x1, w.y1, w.x2, w.y2, "PENCERE") }
         for b in a.objects {
@@ -102,6 +102,9 @@ enum Exporter {
 
     static func lines(_ d: ScanData) -> [String] {
         let a = d.analysis
+        if a.isObject {
+            return ["Boy: \(Units.len(a.length))", "En: \(Units.len(a.width))", "Yükseklik: \(Units.len(a.height))"]
+        }
         var out: [String] = []
         for (i, w) in a.walls.enumerated() { out.append("Duvar \(i + 1): \(Units.len(w.length)) × \(Units.len(w.height))") }
         for (i, w) in a.windows.enumerated() { out.append("Pencere \(i + 1): \(Units.len(w.length)) × \(Units.len(w.height))") }
@@ -126,8 +129,12 @@ enum Exporter {
             }
             text(d.name, 28, bold: true)
             text(DateFormatter.localizedString(from: d.date, dateStyle: .medium, timeStyle: .short), 11)
-            text("\(Units.dims(a.length, a.width))  ·  \(Units.area(a.area))  ·  Yükseklik \(Units.len(a.height))", 15, bold: true)
-            text("\(a.walls.count) duvar · \(a.windows.count) pencere · \(a.doors.count) kapı · \(a.objects.count) nesne", 12)
+            if a.isObject {
+                text("\(a.summary)  ·  Taban alanı \(Units.smallArea(a.area))", 15, bold: true)
+            } else {
+                text("\(Units.dims(a.length, a.width))  ·  \(Units.area(a.area))  ·  Yükseklik \(Units.len(a.height))", 15, bold: true)
+                text("\(a.walls.count) duvar · \(a.windows.count) pencere · \(a.doors.count) kapı · \(a.objects.count) nesne", 12)
+            }
             y += 6
             let g = ctx.cgContext
             g.saveGState(); g.translateBy(x: 40, y: y)

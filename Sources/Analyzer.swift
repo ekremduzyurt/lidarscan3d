@@ -3,6 +3,30 @@ import simd
 
 /// ARKit mesh sınıflandırmasından (duvar/zemin/tavan/pencere/kapı/masa/koltuk) gerçek oda ölçüleri çıkarır.
 enum Analyzer {
+    /// Oda izdüşümü: alan, boy/en ve hücre ızgarası.
+    struct Footprint {
+        var area: Float
+        var length: Float
+        var width: Float
+        var inside: [Bool]
+        var nx: Int, ny: Int
+        var ox: Float, oy: Float
+        var cell: Float
+
+        /// p noktasının r metre çevresinde oda içi hücre var mı?
+        func near(_ p: SIMD2<Float>, _ r: Float) -> Bool {
+            let ix = Int(floor((p.x - ox) / cell)), iy = Int(floor((p.y - oy) / cell))
+            let k = Int(ceil(r / cell))
+            for dy in -k...k {
+                for dx in -k...k {
+                    let x = ix + dx, y = iy + dy
+                    if x >= 0 && y >= 0 && x < nx && y < ny && inside[y * nx + x] { return true }
+                }
+            }
+            return false
+        }
+    }
+
     struct Key: Hashable { var x: Int; var y: Int; var z: Int }
 
     static func components(_ idx: [Int], _ cent: [SIMD3<Float>], cell: Float) -> [[Int]] {
@@ -46,6 +70,184 @@ enum Analyzer {
         }
         if !cur.isEmpty { out.append(cur) }
         return out
+    }
+
+    /// Yerleşim alanı (m²): zemin, tavan ve mobilya üçgenlerinin yatay izdüşümü.
+    /// Küçük boşluklar kapatılır; dışarıdan ulaşılamayan iç boşluklar da alana katılır.
+    static func footprintArea(_ m: MergedMesh, uv: (SIMD3<Float>) -> SIMD2<Float>,
+                              floorY: Float?, ceilY: Float?) -> Footprint? {
+        struct T { var a: SIMD2<Float>; var b: SIMD2<Float>; var c: SIMD2<Float> }
+        var core: [T] = []
+        var extra: [T] = []
+        var fmn = SIMD2<Float>(repeating: .greatestFiniteMagnitude)
+        var fmx = SIMD2<Float>(repeating: -.greatestFiniteMagnitude)
+        for i in 0..<m.triangles.count {
+            let cl = i < m.faceClass.count ? m.faceClass[i] : 0
+            if cl == 1 || cl == 6 || cl == 7 { continue }      // duvar, pencere, kapı: sınır çizgisidir, alan değil
+            let t = m.triangles[i]
+            let a = m.vertices[Int(t.x)], b = m.vertices[Int(t.y)], c = m.vertices[Int(t.z)]
+            let tri = T(a: uv(a), b: uv(b), c: uv(c))
+            if cl == 2 || cl == 3 {
+                core.append(tri)
+                fmn = simd_min(fmn, simd_min(tri.a, simd_min(tri.b, tri.c)))
+                fmx = simd_max(fmx, simd_max(tri.a, simd_max(tri.b, tri.c)))
+            } else {
+                let cy = (a.y + b.y + c.y) / 3
+                if let f = floorY, cy < f - 0.1 { continue }
+                if let ce = ceilY, cy > ce + 0.1 { continue }
+                extra.append(tri)
+            }
+        }
+        if core.count < 20 { return nil }
+
+        let pad: Float = 0.1
+        let lo = fmn - SIMD2<Float>(repeating: pad)
+        let hi = fmx + SIMD2<Float>(repeating: pad)
+        var all = core
+        for t in extra {
+            let cc = (t.a + t.b + t.c) / 3
+            if cc.x >= lo.x && cc.x <= hi.x && cc.y >= lo.y && cc.y <= hi.y { all.append(t) }
+        }
+
+        var cell: Float = 0.05
+        let margin = 6
+        var nx = Int(ceil((hi.x - lo.x) / cell)) + 2 * margin + 1
+        var ny = Int(ceil((hi.y - lo.y) / cell)) + 2 * margin + 1
+        if nx * ny > 1_500_000 {
+            cell = 0.1
+            nx = Int(ceil((hi.x - lo.x) / cell)) + 2 * margin + 1
+            ny = Int(ceil((hi.y - lo.y) / cell)) + 2 * margin + 1
+        }
+        if nx * ny > 1_500_000 || nx <= 0 || ny <= 0 { return nil }
+        let ox = lo.x - Float(margin) * cell
+        let oy = lo.y - Float(margin) * cell
+
+        var grid = [Bool](repeating: false, count: nx * ny)
+        func mark(_ p: SIMD2<Float>) {
+            let ix = Int(floor((p.x - ox) / cell)), iy = Int(floor((p.y - oy) / cell))
+            if ix >= 0 && iy >= 0 && ix < nx && iy < ny { grid[iy * nx + ix] = true }
+        }
+        for t in all {
+            let mn = simd_min(t.a, simd_min(t.b, t.c))
+            let mx = simd_max(t.a, simd_max(t.b, t.c))
+            let x0 = max(0, Int(floor((mn.x - ox) / cell)))
+            let x1 = min(nx - 1, Int(floor((mx.x - ox) / cell)))
+            let y0 = max(0, Int(floor((mn.y - oy) / cell)))
+            let y1 = min(ny - 1, Int(floor((mx.y - oy) / cell)))
+            let d1: Float = (t.b.y - t.c.y) * (t.a.x - t.c.x)
+            let d2: Float = (t.c.x - t.b.x) * (t.a.y - t.c.y)
+            let d = d1 + d2
+            // İnce / dikey üçgenler hücre merkezine denk gelmeyebilir: köşe ve orta noktalarını işaretle
+            if x1 - x0 < 2 || y1 - y0 < 2 || abs(d) < 1e-9 {
+                mark(t.a); mark(t.b); mark(t.c)
+                mark((t.a + t.b) / 2); mark((t.b + t.c) / 2); mark((t.c + t.a) / 2)
+                mark((t.a + t.b + t.c) / 3)
+            }
+            if x1 < x0 || y1 < y0 || abs(d) < 1e-9 { continue }
+            for iy in y0...y1 {
+                for ix in x0...x1 {
+                    if grid[iy * nx + ix] { continue }
+                    let px = ox + (Float(ix) + 0.5) * cell
+                    let py = oy + (Float(iy) + 0.5) * cell
+                    let n1: Float = (t.b.y - t.c.y) * (px - t.c.x) + (t.c.x - t.b.x) * (py - t.c.y)
+                    let n2: Float = (t.c.y - t.a.y) * (px - t.c.x) + (t.a.x - t.c.x) * (py - t.c.y)
+                    let w1 = n1 / d, w2 = n2 / d
+                    if w1 >= 0 && w2 >= 0 && w1 + w2 <= 1 { grid[iy * nx + ix] = true }
+                }
+            }
+        }
+
+        func morph(_ g: [Bool], _ r: Int, _ grow: Bool) -> [Bool] {
+            var h = g
+            for y in 0..<ny {
+                for x in 0..<nx {
+                    var v = !grow
+                    for k in -r...r {
+                        let xx = x + k
+                        let s = (xx >= 0 && xx < nx) ? g[y * nx + xx] : false
+                        if grow { if s { v = true; break } } else { if !s { v = false; break } }
+                    }
+                    h[y * nx + x] = v
+                }
+            }
+            var o = h
+            for y in 0..<ny {
+                for x in 0..<nx {
+                    var v = !grow
+                    for k in -r...r {
+                        let yy = y + k
+                        let s = (yy >= 0 && yy < ny) ? h[yy * nx + x] : false
+                        if grow { if s { v = true; break } } else { if !s { v = false; break } }
+                    }
+                    o[y * nx + x] = v
+                }
+            }
+            return o
+        }
+        // Kapama: küçük boşlukları doldurur, sınırı kaydırmaz
+        let closed = morph(morph(grid, 4, true), 4, false)
+
+        // Dışarıdan ulaşılabilen hücreler dış kabul edilir; kalan her şey oda alanıdır
+        var outside = [Bool](repeating: false, count: nx * ny)
+        var stack: [Int] = []
+        func push(_ k: Int) {
+            if !closed[k] && !outside[k] { outside[k] = true; stack.append(k) }
+        }
+        for x in 0..<nx { push(x); push((ny - 1) * nx + x) }
+        for y in 0..<ny { push(y * nx); push(y * nx + nx - 1) }
+        while let k = stack.popLast() {
+            let x = k % nx, y = k / nx
+            if x > 0 { push(k - 1) }
+            if x < nx - 1 { push(k + 1) }
+            if y > 0 { push(k - nx) }
+            if y < ny - 1 { push(k + nx) }
+        }
+        var inside = [Bool](repeating: false, count: nx * ny)
+        var count = 0
+        for k in 0..<(nx * ny) where !outside[k] { inside[k] = true; count += 1 }
+        let area = Float(count) * cell * cell
+        if area < 1.5 { return nil }
+
+        // Boy / en: iç hücrelerin en küçük alanlı dikdörtgeni (kaba tarama + ince arama). Uçlardaki %0,2 gürültü atılır.
+        var xs: [Float] = [], ys: [Float] = []
+        let every = max(1, count / 20000)
+        var n = 0
+        for k in 0..<(nx * ny) where inside[k] {
+            if n % every == 0 {
+                xs.append(ox + (Float(k % nx) + 0.5) * cell)
+                ys.append(oy + (Float(k / nx) + 0.5) * cell)
+            }
+            n += 1
+        }
+        func rect(_ deg: Float) -> (Float, Float, Float) {
+            let phi = deg * Float.pi / 180
+            let cp = cos(phi), sp = sin(phi)
+            var us: [Float] = [], vs: [Float] = []
+            us.reserveCapacity(xs.count); vs.reserveCapacity(xs.count)
+            for i in 0..<xs.count {
+                us.append(xs[i] * cp + ys[i] * sp)
+                vs.append(-xs[i] * sp + ys[i] * cp)
+            }
+            us.sort(); vs.sort()
+            let lo = Int(Float(us.count - 1) * 0.002), hi = Int(Float(us.count - 1) * 0.998)
+            let du = us[hi] - us[lo] + cell, dv = vs[hi] - vs[lo] + cell
+            return (du * dv, max(du, dv), min(du, dv))
+        }
+        var best = rect(0)
+        var bestDeg: Float = 0
+        var deg: Float = 3
+        while deg < 90 {
+            let r = rect(deg)
+            if r.0 < best.0 { best = r; bestDeg = deg }
+            deg += 3
+        }
+        var fine = bestDeg - 2.5
+        while fine <= bestDeg + 2.5 {
+            let r = rect(fine)
+            if r.0 < best.0 { best = r }
+            fine += 0.5
+        }
+        return Footprint(area: area, length: best.1, width: best.2, inside: inside, nx: nx, ny: ny, ox: ox, oy: oy, cell: cell)
     }
 
     static func analyze(_ m: MergedMesh) -> Analysis {
@@ -141,8 +343,18 @@ enum Analyzer {
             }
             return out.sorted { $0.1 > $1.1 }.prefix(12).map { $0.0 }
         }
-        let wins = openings(6)
-        let doors = openings(7)
+        var wins = openings(6)
+        var doors = openings(7)
+
+        // Oda izdüşümü: alan + boy/en; odanın dışına taşan sahte duvar/pencere/kapıları ele
+        let fp = footprintArea(m, uv: uv, floorY: floorY, ceilY: ceilY)
+        if let f = fp {
+            func mid(_ s: Seg) -> SIMD2<Float> { SIMD2<Float>((s.x1 + s.x2) / 2, (s.y1 + s.y2) / 2) }
+            let w2 = walls.filter { f.near(mid($0), 0.4) }
+            if w2.count >= 2 { walls = w2 }
+            wins = wins.filter { f.near(mid($0), 0.5) }
+            doors = doors.filter { f.near(mid($0), 0.5) }
+        }
 
         // Nesneler
         var objs: [Obj] = []
@@ -183,30 +395,20 @@ enum Analyzer {
         if let f = floorY, let c = ceilY, c > f { res.height = c - f }
         else if let a = walls.map({ $0.h0 }).min(), let b = walls.map({ $0.h1 }).max() { res.height = b - a }
 
-        // Alan: zemin+tavan kapsama ızgarası
-        let cell: Float = 0.2
-        let nx = Int(ceil(du / cell)) + 1, ny = Int(ceil(dv / cell)) + 1
+        // Alan: zemin / tavan / mobilya izdüşümü (duvar tespitinden bağımsız)
         var area = du * dv
-        let cover = byClass[2] + byClass[3]
-        if !cover.isEmpty && nx * ny > 0 && nx * ny < 4_000_000 {
-            var grid = [Bool](repeating: false, count: nx * ny)
-            for i in cover {
-                let q = uv(cent[i])
-                let ix = Int((q.x - minU) / cell), iy = Int((q.y - minV) / cell)
-                if ix >= 0 && iy >= 0 && ix < nx && iy < ny { grid[iy * nx + ix] = true }
-            }
-            var g2 = grid
-            for y in 0..<ny { for x in 0..<nx where !grid[y * nx + x] {
-                var c = 0
-                for dy in -1...1 { for dx in -1...1 where dx != 0 || dy != 0 {
-                    let xx = x + dx, yy = y + dy
-                    if xx >= 0 && yy >= 0 && xx < nx && yy < ny && grid[yy * nx + xx] { c += 1 }
-                } }
-                if c >= 5 { g2[y * nx + x] = true }
-            } }
-            let filled = Float(g2.filter { $0 }.count) * cell * cell
-            if filled > 0.3 * du * dv { area = min(filled, du * dv) }
+        var warns: [String] = []
+        if let f = fp {
+            area = f.area
+            res.length = f.length          // boy/en da oda izdüşümünden (sahte duvarlardan etkilenmez)
+            res.width = f.width
+        } else {
+            warns.append("Zemin/tavan yeterince taranmadı: alan ve boy/en kaba tahmindir. Zemini ve tavanı da tarayın.")
         }
+        if floorY == nil { warns.append("Zemin algılanamadı: yükseklik ve alan zayıf. Zemini de tarayın.") }
+        if ceilY == nil { warns.append("Tavan algılanamadı: yükseklik duvarlardan tahmin edildi. Tavanı da tarayın.") }
+        if walls.count < 3 { warns.append("Yeterli duvar algılanamadı: ölçüler hatalı olabilir. Duvarları baştan sona tarayın.") }
+        res.warnings = warns.isEmpty ? nil : warns
         res.area = area
         res.walls = walls
         res.windows = wins

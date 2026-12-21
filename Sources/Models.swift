@@ -65,6 +65,11 @@ extension MergedMesh {
     }
 }
 
+enum ScanMode: String, Identifiable {
+    case room, object
+    var id: String { rawValue }
+}
+
 /// Plan koordinatları: duvarlara hizalı döndürülmüş düzlem (metre).
 struct Seg: Codable, Identifiable {
     var id = UUID()
@@ -91,6 +96,10 @@ struct Analysis: Codable {
     var windows: [Seg] = []
     var doors: [Seg] = []
     var objects: [Obj] = []
+    var kind: String? = nil          // nil/"room": mahal, "object": nesne
+    var warnings: [String]? = nil    // tarama sonrası kalite uyarıları
+    var texCoverage: Float? = nil    // dokulu üçgen oranı (0...1)
+    var keyframes: Int? = nil        // alınan renk karesi sayısı
 
     func bounds() -> (minX: Float, minY: Float, maxX: Float, maxY: Float) {
         var xs: [Float] = [], ys: [Float] = []
@@ -98,6 +107,15 @@ struct Analysis: Codable {
         for o in objects { xs += [o.cx - o.w / 2, o.cx + o.w / 2]; ys += [o.cy - o.d / 2, o.cy + o.d / 2] }
         guard let a = xs.min(), let b = xs.max(), let c = ys.min(), let d = ys.max() else { return (0, 0, 1, 1) }
         return (a, c, b, d)
+    }
+}
+
+extension Analysis {
+    var isObject: Bool { kind == "object" }
+    /// Liste ve başlıklarda gösterilen kısa özet.
+    var summary: String {
+        if isObject { return "\(Units.num(length)) × \(Units.num(width)) × \(Units.num(height)) \(Units.suffix)" }
+        return "\(Units.dims(length, width)) · \(Units.area(area))"
     }
 }
 
@@ -143,4 +161,7 @@ enum Units {
     static var suffix: String { display }
     static func dims(_ l: Float, _ w: Float) -> String { "\(num(l)) × \(num(w)) \(suffix)" }
     static func area(_ a: Float) -> String { String(format: "%.1f m²", Double(a)) }
+    static func smallArea(_ a: Float) -> String {
+        a < 1 ? "\(Int((a * 10000).rounded())) cm²" : String(format: "%.2f m²", Double(a))
+    }
 }

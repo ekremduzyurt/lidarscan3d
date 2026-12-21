@@ -11,6 +11,7 @@ struct LiDARScan3DApp: App {
                 HomeView()
                 if showSplash { SplashView().transition(.opacity).zIndex(1) }
             }
+            .preferredColorScheme(.light)
             .onAppear {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) {
                     withAnimation(.easeOut(duration: 0.5)) { showSplash = false }

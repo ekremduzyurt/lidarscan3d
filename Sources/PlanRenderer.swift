@@ -6,7 +6,8 @@ struct PlanXform {
     init(_ a: Analysis, size: CGSize, margin: CGFloat) {
         let b = a.bounds()
         minX = b.minX; minY = b.minY
-        let w = CGFloat(max(b.maxX - b.minX, 0.5)), h = CGFloat(max(b.maxY - b.minY, 0.5))
+        let minSpan: Float = a.isObject ? 0.05 : 0.5
+        let w = CGFloat(max(b.maxX - b.minX, minSpan)), h = CGFloat(max(b.maxY - b.minY, minSpan))
         scale = min((size.width - margin * 2) / w, (size.height - margin * 2) / h)
         ox = (size.width - w * scale) / 2
         oy = (size.height - h * scale) / 2
@@ -36,7 +37,7 @@ enum PlanRenderer {
         let k = size.width / 1000
         UIColor.white.setFill(); g.fill(CGRect(origin: .zero, size: size))
         let tf = PlanXform(a, size: size, margin: 90 * k)
-        let wallW = max(6 * k, 0.12 * tf.scale)
+        let wallW = a.isObject ? 4 * k : max(6 * k, 0.12 * tf.scale)
 
         for o in a.objects {
             let p1 = tf.pt(o.cx - o.w / 2, o.cy - o.d / 2), p2 = tf.pt(o.cx + o.w / 2, o.cy + o.d / 2)
@@ -62,7 +63,7 @@ enum PlanRenderer {
             label(Units.len(s.length), at: CGPoint(x: m.x + dx * 30 * k, y: m.y + dy * 30 * k), size: 22 * k, color: .black)
         }
         // Gösterge
-        let items: [(String, UIColor)] = [("Duvar", .black), ("Kapı", .systemOrange), ("Pencere", .systemBlue), ("Nesne", .gray)]
+        let items: [(String, UIColor)] = a.isObject ? [] : [("Duvar", .black), ("Kapı", .systemOrange), ("Pencere", .systemBlue), ("Nesne", .gray)]
         var x = 30 * k
         let y = size.height - 34 * k
         for (name, col) in items {

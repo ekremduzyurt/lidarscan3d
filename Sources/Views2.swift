@@ -10,6 +10,7 @@ struct ResultView: View {
     @State private var busy = false
     @State private var msg: String?
     @State private var askClose = false
+    @State private var autoOpened = false
 
     init(data: ScanData, onClose: @escaping () -> Void) {
         _data = State(initialValue: data)
@@ -23,17 +24,22 @@ struct ResultView: View {
             VStack(alignment: .leading, spacing: 14) {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(alignment: .top) {
-                        TextField("Oda adı", text: $data.name)
+                        TextField(a.isObject ? "Nesne adı" : "Oda adı", text: $data.name)
                             .font(.system(size: 34, design: .serif)).submitLabel(.done)
                         Spacer()
                         Image(systemName: "checkmark.circle.fill").font(.system(size: 34)).foregroundStyle(accent)
                     }
-                    Text("\(Units.dims(a.length, a.width))  ·  \(Units.area(a.area))").font(.title3.bold())
-                    Text("\(a.walls.count) duvar · \(a.windows.count) pencere · \(a.doors.count) kapı · \(a.objects.count) nesne · Yükseklik \(Units.len(a.height))")
+                    Text(a.summary).font(.title3.bold())
+                    Text(a.isObject
+                         ? "Boy × en × yükseklik · Taban alanı \(Units.smallArea(a.area))"
+                         : "\(a.walls.count) duvar · \(a.windows.count) pencere · \(a.doors.count) kapı · \(a.objects.count) nesne · Yükseklik \(Units.len(a.height))")
                         .font(.subheadline).foregroundStyle(.secondary)
+                    if let c = a.texCoverage {
+                        Text("Doku kapsaması: %\(Int(c * 100))").font(.footnote).foregroundStyle(c < 0.6 ? Color.orange : Color.secondary)
+                    }
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 90), spacing: 8)], alignment: .leading, spacing: 8) {
                         chip("3D model") { showPreview = true }
-                        chip("Kat planı") { showPlan = true }
+                        chip(a.isObject ? "Üstten plan" : "Kat planı") { showPlan = true }
                         chip("USDZ") { export(.usdz) }
                         chip("PDF") { export(.pdf) }
                         chip("DXF") { export(.dxf) }
@@ -46,6 +52,19 @@ struct ResultView: View {
                 }
                 .padding(18)
                 .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 22))
+
+                if let w = a.warnings, !w.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label("Dikkat", systemImage: "exclamationmark.triangle.fill").font(.headline).foregroundStyle(.orange)
+                        ForEach(w, id: \.self) { Text("• " + $0).font(.subheadline) }
+                    }
+                    .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 16))
+                }
+
+                Button { showPreview = true } label: {
+                    Label("3D Modeli Gör", systemImage: "cube").frame(maxWidth: .infinity).padding(.vertical, 6)
+                }.buttonStyle(.bordered).tint(accent)
 
                 if busy { HStack { ProgressView(); Text("Hazırlanıyor…").foregroundStyle(.secondary) } }
                 if let m = msg { Text(m).font(.footnote).foregroundStyle(.secondary) }
@@ -62,6 +81,11 @@ struct ResultView: View {
             .padding()
         }
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            guard data.id == nil, !autoOpened else { return }
+            autoOpened = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { showPreview = true }
+        }
         .sheet(item: $share) { ActivityView(items: [$0.url]) }
         .fullScreenCover(isPresented: $showPreview) { PreviewScreen(mesh: data.mesh, tex: data.tex) }
         .sheet(isPresented: $showPlan) { NavigationStack { MeasureView(name: data.name, analysis: data.analysis) } }
@@ -88,7 +112,7 @@ struct ResultView: View {
         let plan = d.id == nil ? PlanRenderer.image(d.analysis) : nil
         DispatchQueue.global(qos: .userInitiated).async {
             let id = ScanStore.shared.save(d, thumb: thumb, plan: plan)
-            DispatchQueue.main.async { data.id = id; busy = false; msg = "Kaydedildi. Kat planı Kayıtlı Görseller'e eklendi." }
+            DispatchQueue.main.async { data.id = id; busy = false; msg = d.analysis.isObject ? "Kaydedildi. Üstten plan Kayıtlı Görseller'e eklendi." : "Kaydedildi. Kat planı Kayıtlı Görseller'e eklendi." }
         }
     }
 
@@ -120,9 +144,9 @@ struct ScanListView: View {
                         } else { RoundedRectangle(cornerRadius: 8).fill(.gray.opacity(0.3)).frame(width: 64, height: 48) }
                         VStack(alignment: .leading, spacing: 2) {
                             Text(s.name).font(.headline)
-                            Text("\(Units.dims(s.analysis.length, s.analysis.width)) · \(Units.area(s.analysis.area)) · \(ScanStore.fmt(ScanStore.size(of: store.dir(s.id))))")
+                            Text("\(s.analysis.summary) · \(ScanStore.fmt(ScanStore.size(of: store.dir(s.id))))")
                                 .font(.caption).foregroundStyle(.secondary)
-                            Text(DateFormatter.localizedString(from: s.date, dateStyle: .medium, timeStyle: .short)).font(.caption2).foregroundStyle(.secondary)
+                            Text((s.analysis.isObject ? "Nesne · " : "Mahal · ") + DateFormatter.localizedString(from: s.date, dateStyle: .medium, timeStyle: .short)).font(.caption2).foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -203,7 +227,7 @@ struct MeasureHome: View {
                 NavigationLink(destination: MeasureView(name: s.name, analysis: s.analysis)) {
                     VStack(alignment: .leading) {
                         Text(s.name).font(.headline)
-                        Text("\(Units.dims(s.analysis.length, s.analysis.width)) · \(Units.area(s.analysis.area))").font(.caption).foregroundStyle(.secondary)
+                        Text(s.analysis.summary).font(.caption).foregroundStyle(.secondary)
                     }
                 }
             }
@@ -351,13 +375,27 @@ struct SettingsView: View {
 struct HelpView: View {
     var body: some View {
         List {
-            Section("Tarama") {
-                Text("1. Yeni Tarama'ya dokunun ve telefonu yavaşça gezdirin.")
+            Section("Mahal Tarama") {
+                Text("1. Mahal Tarama'ya dokunun ve telefonu yavaşça gezdirin.")
                 Text("2. Mavi alan taranmış yerdir. Duvar, zemin, tavan ve köşeleri mutlaka tarayın.")
                 Text("3. Turuncu uyarı çıkarsa telefonu yavaşlatın; netleşene kadar renk alınmaz, tarama devam eder.")
                 Text("4. Bitince 'Bitir'e dokunun. Oda ölçüleri ve renkli 3D model hesaplanır.")
             }
+            Section("Nesne Tarama") {
+                Text("1. Nesne Tarama'ya dokunun, nesneyi ekranın ortasına alın ve 'Nesneyi Seç'e dokunun.")
+                Text("2. Sarı halkaları kaydırıcıyla nesneden biraz büyük olacak şekilde ayarlayın. Halkanın dışı ve masa yüzeyi alınmaz.")
+                Text("3. Nesnenin etrafında yavaşça dönün; yanlarını ve üstünü tarayın. İyi ışık ve düz renkli bir masa daha temiz sonuç verir.")
+                Text("4. 'Bitir'e dokunun. Yalnızca nesne ayıklanır; boy, en, yükseklik hesaplanır ve Kaydet ile saklanır.")
+            }
+            Section("Uyarılar") {
+                Text("Işık yetersiz: ışığı artırın. Renk ve netlik bozulur.")
+                Text("Hızlı hareket / bulanık kare: yavaşlayın, uyarı kalkana kadar bekleyin.")
+                Text("Takip kaybı: telefonu sabit tutup bekleyin, dokulu bir yüzeye bakın.")
+                Text("Nesneye çok yakın: biraz uzaklaşın (odak bozulur). Çok uzak: yaklaşın.")
+                Text("Uyarı çıkınca telefon titrer. Bitişte 'Dikkat' kutusu eksikleri listeler.")
+            }
             Section("Sonuç") {
+                Text("Tarama bitince 3D model kendiliğinden açılır; Kapat ile sonuç ekranına dönersiniz.")
                 Text("Kaydet ile tarama saklanır. Kaydetmezseniz hiçbir şey diske yazılmaz.")
                 Text("USDZ, PDF, DXF, PLY, OBJ, STL dosyaları paylaşılabilir. Renk PLY ve OBJ'de korunur.")
                 Text("Ölçüm Aracı: kat planında iki noktaya dokunarak mesafe ölçün.")
