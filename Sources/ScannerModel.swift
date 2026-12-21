@@ -221,7 +221,7 @@ final class ScannerModel: NSObject, ObservableObject, ARSCNViewDelegate, ARSessi
             root.addChildNode(n)
         }
         root.position = SCNVector3(c.x, c.y, c.z)
-        scnView.scene?.rootNode.addChildNode(root)
+        scnView.scene.rootNode.addChildNode(root)
         objNode = root
     }
 
