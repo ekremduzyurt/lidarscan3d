@@ -1,6 +1,7 @@
 import SwiftUI
 import SceneKit
 import ARKit
+import Photos
 
 let accent = Color(red: 0.30, green: 0.52, blue: 0.42)
 
@@ -154,6 +155,11 @@ struct ScanFlowView: View {
         return "Sarı halkanın içindekiler alınır. Nesnenin etrafında yavaşça dönün; yanlarını ve üstünü tarayın."
     }
 
+    private var canFinish: Bool {
+        let minimumTriangles = mode == .object ? 80 : 500
+        return model.triangleCount >= minimumTriangles && (mode != .object || model.objCenter != nil)
+    }
+
     private var objectPanel: some View {
         VStack(spacing: 8) {
             if model.objCenter != nil {
@@ -186,7 +192,8 @@ struct ScanFlowView: View {
             }
         }
         .onAppear { if model.phase == .ready { showTips = true } }
-        .onDisappear { model.teardown() }
+        .onDisappear { model.teardown(); UIApplication.shared.isIdleTimerDisabled = false }
+        .onChange(of: model.phase) { p in UIApplication.shared.isIdleTimerDisabled = (p == .scanning || p == .analyzing) }
         .alert("Tarama öncesi", isPresented: $showTips) {
             Button("Başla") { model.start() }
         } message: { Text(tips) }
@@ -229,8 +236,8 @@ struct ScanFlowView: View {
                             .padding(.horizontal, 26).padding(.vertical, 18)
                             .background(accent, in: Capsule()).foregroundStyle(.white)
                     }
-                    .disabled(model.triangleCount < 500 || (mode == .object && model.objCenter == nil))
-                    .opacity(model.triangleCount < 500 || (mode == .object && model.objCenter == nil) ? 0.5 : 1)
+                    .disabled(!canFinish)
+                    .opacity(canFinish ? 1 : 0.5)
                 }
                 .padding(.bottom, 10)
             }
@@ -310,12 +317,22 @@ struct PreviewScreen: View {
             }.padding()
         }
         .background(Color.black.ignoresSafeArea())
-        .onAppear { if scene == nil { scene = MeshBuilder.previewScene(mesh, tex) } }
+        .onAppear {
+            guard scene == nil else { return }
+            DispatchQueue.global(qos: .userInitiated).async {
+                let s = MeshBuilder.previewScene(mesh, tex)
+                DispatchQueue.main.async { scene = s }
+            }
+        }
     }
 
     private func saveToGallery() {
         guard let img = ref?.snapshot() else { message = "Görüntü alınamadı."; return }
-        UIImageWriteToSavedPhotosAlbum(img, nil, nil, nil)
-        message = "Galeriye kaydedildi."
+        ScanStore.shared.saveImage(img)
+        PHPhotoLibrary.shared().performChanges({
+            _ = PHAssetChangeRequest.creationRequestForAsset(from: img)
+        }) { ok, _ in
+            DispatchQueue.main.async { message = ok ? "Galeriye kaydedildi." : "Fotoğraflar'a kaydedilemedi. İzni Ayarlar'dan kontrol edin." }
+        }
     }
 }

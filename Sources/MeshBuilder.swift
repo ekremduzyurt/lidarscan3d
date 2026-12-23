@@ -112,7 +112,8 @@ enum MeshBuilder {
                     let v = m.vertices[vi[j]]
                     pos.append(SCNVector3(v.x, v.y, v.z))
                     let q = t.triUV[i * 3 + j]
-                    uv.append(CGPoint(x: CGFloat(q.x), y: CGFloat(q.y)))
+                    // Kayıtta v = 1 - py/h (alt-sol köken); SceneKit üst-sol köken bekler.
+                    uv.append(CGPoint(x: CGFloat(q.x), y: CGFloat(1 - q.y)))
                 }
             }
             let idx = (0..<pos.count).map { UInt32($0) }
@@ -122,7 +123,15 @@ enum MeshBuilder {
             let mat = SCNMaterial()
             mat.lightingModel = .constant
             mat.isDoubleSided = doubleSided
-            if k >= 0, k < t.images.count, let img = UIImage(data: t.images[k]) {
+            var image: UIImage?
+            if k >= 0, k < t.images.count {
+                image = UIImage(data: t.images[k])
+                if t.images.count > 80, let full = image {
+                    let s = 768 / max(full.size.width, 1)
+                    if s < 1 { image = full.preparingThumbnail(of: CGSize(width: 768, height: full.size.height * s)) ?? full }
+                }
+            }
+            if let img = image {
                 mat.diffuse.contents = img
                 mat.diffuse.wrapS = .clamp; mat.diffuse.wrapT = .clamp
                 mat.diffuse.mipFilter = .linear; mat.diffuse.minificationFilter = .linear; mat.diffuse.magnificationFilter = .linear

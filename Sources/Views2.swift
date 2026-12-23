@@ -108,11 +108,15 @@ struct ResultView: View {
     private func save() {
         busy = true; msg = nil
         let d = data
-        let thumb = d.id == nil ? MeshBuilder.thumbnail(d.mesh, d.tex) : nil
-        let plan = d.id == nil ? PlanRenderer.image(d.analysis) : nil
         DispatchQueue.global(qos: .userInitiated).async {
-            let id = ScanStore.shared.save(d, thumb: thumb, plan: plan)
-            DispatchQueue.main.async { data.id = id; busy = false; msg = d.analysis.isObject ? "Kaydedildi. Üstten plan Kayıtlı Görseller'e eklendi." : "Kaydedildi. Kat planı Kayıtlı Görseller'e eklendi." }
+            let thumb = d.id == nil ? MeshBuilder.thumbnail(d.mesh, d.tex) : nil
+            let plan = d.id == nil ? PlanRenderer.image(d.analysis) : nil
+            do {
+                let id = try ScanStore.shared.save(d, thumb: thumb, plan: plan)
+                DispatchQueue.main.async { data.id = id; busy = false; msg = d.analysis.isObject ? "Kaydedildi. Üstten plan Kayıtlı Görseller'e eklendi." : "Kaydedildi. Kat planı Kayıtlı Görseller'e eklendi." }
+            } catch {
+                DispatchQueue.main.async { busy = false; msg = "KAYDEDİLEMEDİ: \(error.localizedDescription)" }
+            }
         }
     }
 
@@ -299,7 +303,7 @@ struct MeasureView: View {
                 ForEach(Array(Exporter.lines(ScanData(id: nil, name: name, date: Date(), mesh: MergedMesh(), analysis: analysis)).enumerated()), id: \.offset) { _, l in
                     Text(l).font(.subheadline)
                 }
-                Text("Çevre: \(Units.len(analysis.perimeter)) · Yükseklik: \(Units.len(analysis.height))")
+                Text("Duvar toplamı: \(Units.len(analysis.perimeter)) · Yükseklik: \(Units.len(analysis.height))")
                     .font(.footnote).foregroundStyle(.secondary)
             }.padding()
         }
@@ -377,7 +381,7 @@ struct HelpView: View {
         List {
             Section("Mahal Tarama") {
                 Text("1. Mahal Tarama'ya dokunun ve telefonu yavaşça gezdirin.")
-                Text("2. Mavi alan taranmış yerdir. Duvar, zemin, tavan ve köşeleri mutlaka tarayın.")
+                Text("2. Renkli tel ağ taranan yeri gösterir (kırmızı yakın, yeşil ve beyaz uzak). Duvar, zemin, tavan ve köşeleri mutlaka tarayın.")
                 Text("3. Turuncu uyarı çıkarsa telefonu yavaşlatın; netleşene kadar renk alınmaz, tarama devam eder.")
                 Text("4. Bitince 'Bitir'e dokunun. Oda ölçüleri ve renkli 3D model hesaplanır.")
             }

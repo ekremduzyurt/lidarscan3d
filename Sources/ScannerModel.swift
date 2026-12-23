@@ -64,7 +64,14 @@ final class ScannerModel: NSObject, ObservableObject, ARSCNViewDelegate, ARSessi
         let c = ARWorldTrackingConfiguration()
         c.sceneReconstruction = ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification)
             ? .meshWithClassification : .mesh
-        if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) { c.frameSemantics = .sceneDepth }
+        var semantics: ARConfiguration.FrameSemantics = []
+        if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
+            semantics.insert(.sceneDepth)
+        }
+        if ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth) {
+            semantics.insert(.smoothedSceneDepth)
+        }
+        c.frameSemantics = semantics
         c.isAutoFocusEnabled = true
         lastConfig = c
         anchors.removeAll(); keyframes.removeAll()
@@ -84,7 +91,20 @@ final class ScannerModel: NSObject, ObservableObject, ARSCNViewDelegate, ARSessi
     }
 
     func finish() {
+        guard phase == .scanning || phase == .paused else { return }
         scnView.session.pause(); stopTimer(); phase = .analyzing; holdMessage = nil
+        finishWhenCaptureIsIdle()
+    }
+
+    /// Bitir'e dokunma ile son kare JPEG/depth kopyasının bitişi arasındaki yarışı önler.
+    private func finishWhenCaptureIsIdle() {
+        guard phase == .analyzing else { return }
+        if busy {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
+                self?.finishWhenCaptureIsIdle()
+            }
+            return
+        }
         var snap = Array(anchors.values)
         let kfs = keyframes
         let mode = self.mode, center = objCenter, radius = objRadius
@@ -109,13 +129,15 @@ final class ScannerModel: NSObject, ObservableObject, ARSCNViewDelegate, ARSessi
                     return
                 }
                 mesh = cr.mesh
+                mesh = TSDFPoissonReconstructor.reconstruct(mesh, frames: kfs, mode: .object)
                 an = ObjectCropper.analysis(mesh, supportY: cr.supportY, supportFound: cr.supportFound)
-                Texturer.depthTolScale = 0.3
+                Texturer.depthTolScale = 0.6
                 tex = Texturer.build(&mesh, kfs)
                 Texturer.depthTolScale = 1
             } else {
                 an = Analyzer.analyze(mesh)                              // ölçüler ham ağdan hesaplanır
                 mesh = MeshCleanup.dropIslands(mesh, minArea: 0.15)      // havada asılı kırıntıları at
+                mesh = TSDFPoissonReconstructor.reconstruct(mesh, frames: kfs, mode: .room)
                 tex = Texturer.build(&mesh, kfs)
             }
             // Kalite raporu
@@ -284,6 +306,10 @@ final class ScannerModel: NSObject, ObservableObject, ARSCNViewDelegate, ARSessi
         recount()
     }
 
+    func sessionWasInterrupted(_ session: ARSession) {
+        if phase == .scanning { pause() }
+    }
+
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
         guard phase == .scanning else { return }
         let ct = frame.camera.transform.columns.3
@@ -443,7 +469,7 @@ final class ScannerModel: NSObject, ObservableObject, ARSCNViewDelegate, ARSessi
               let jpeg = UIImage(cgImage: cg).jpegData(compressionQuality: 0.7) else { return nil }
 
         var depth: [Float] = []; var dw = 0, dh = 0
-        if let dm = frame.sceneDepth?.depthMap {
+        if let dm = frame.smoothedSceneDepth?.depthMap ?? frame.sceneDepth?.depthMap {
             CVPixelBufferLockBaseAddress(dm, .readOnly)
             if let base = CVPixelBufferGetBaseAddress(dm) {
                 dw = CVPixelBufferGetWidth(dm); dh = CVPixelBufferGetHeight(dm)
@@ -451,7 +477,10 @@ final class ScannerModel: NSObject, ObservableObject, ARSCNViewDelegate, ARSessi
                 depth = [Float](repeating: 0, count: dw * dh)
                 for yy in 0..<dh {
                     let row = base.advanced(by: yy * bpr).assumingMemoryBound(to: Float32.self)
-                    for xx in 0..<dw { depth[yy * dw + xx] = row[xx] }
+                    for xx in 0..<dw {
+                        let z = row[xx]
+                        depth[yy * dw + xx] = z.isFinite && z > 0 ? z : 0
+                    }
                 }
             }
             CVPixelBufferUnlockBaseAddress(dm, .readOnly)

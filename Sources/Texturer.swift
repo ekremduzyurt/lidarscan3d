@@ -79,7 +79,7 @@ enum Texturer {
         let dy = min(kf.dh - 1, max(0, Int(py / kf.h * Float(kf.dh))))
         let d = kf.depth[dy * kf.dw + dx]
         if d <= 0 { return true }
-        return abs(d - z) < (0.15 + 0.06 * z) * tol * depthTolScale
+        return abs(d - z) < (0.05 + 0.03 * z) * tol * depthTolScale
     }
 
     static func decodeRGBA(_ data: Data, maxW: Int = 0) -> (bytes: [UInt8], w: Int, h: Int)? {
@@ -188,8 +188,8 @@ enum Texturer {
         let dist = simd_length(tc)
         if dist < 0.15 || dist > 8 { return nil }
         if simd_dot(n, tc / dist) < 0.05 { return nil }
-        guard let pc = proj(kf, c), let pa = proj(kf, a), let pb = proj(kf, b), let pd = proj(kf, d) else { return nil }
-        _ = pc
+        guard let pc = proj(kf, c), let pa = proj(kf, a), let pb = proj(kf, b), let pd = proj(kf, d),
+              visible(kf, pc.0, pc.1, pc.2, tol: 2.5) else { return nil }   // önündeki eşya arkaya yapışmasın
         return (0.01,
                 SIMD2<Float>(pa.0 / kf.w, 1 - pa.1 / kf.h),
                 SIMD2<Float>(pb.0 / kf.w, 1 - pb.1 / kf.h),

@@ -42,20 +42,28 @@ final class ScanStore: ObservableObject {
     func thumbURL(_ id: String) -> URL { dir(id).appendingPathComponent("thumb.jpg") }
 
     /// Diske yazar (arka planda çağrılabilir). Yeni kayıt ise id üretir.
-    func save(_ d: ScanData, thumb: UIImage?, plan: UIImage?) -> String {
+    func save(_ d: ScanData, thumb: UIImage?, plan: UIImage?) throws -> String {
         let id = d.id ?? UUID().uuidString
         let folder = dir(id)
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let meta = ScanMeta(id: id, name: d.name, date: d.date, analysis: d.analysis)
-        if let data = try? JSONEncoder().encode(meta) { try? data.write(to: folder.appendingPathComponent("meta.json")) }
-        if d.id == nil {
-            try? d.mesh.encoded().write(to: folder.appendingPathComponent("mesh.bin"))
-            if let t = d.tex {
-                try? t.encoded().write(to: folder.appendingPathComponent("tex.bin"))
-                for (i, img) in t.images.enumerated() { try? img.write(to: folder.appendingPathComponent("tex_\(i).jpg")) }
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            if d.id == nil {
+                try d.mesh.encoded().write(to: folder.appendingPathComponent("mesh.bin"), options: .atomic)
+                if let t = d.tex {
+                    try t.encoded().write(to: folder.appendingPathComponent("tex.bin"), options: .atomic)
+                    for (i, img) in t.images.enumerated() { try img.write(to: folder.appendingPathComponent("tex_\(i).jpg"), options: .atomic) }
+                }
+                if let j = thumb?.jpegData(compressionQuality: 0.7) { try j.write(to: thumbURL(id), options: .atomic) }
+                if let p = plan?.pngData() { try p.write(to: imagesDir.appendingPathComponent("plan_\(id).png"), options: .atomic) }
             }
-            if let j = thumb?.jpegData(compressionQuality: 0.7) { try? j.write(to: thumbURL(id)) }
-            if let p = plan?.pngData() { try? p.write(to: imagesDir.appendingPathComponent("plan_\(id).png")) }
+            // meta en son: yarım kalan kayıt listede görünmez
+            try JSONEncoder().encode(meta).write(to: folder.appendingPathComponent("meta.json"), options: .atomic)
+        } catch {
+            if d.id == nil {   // yalnızca yeni kaydın yarım dosyaları silinir
+                try? FileManager.default.removeItem(at: folder)
+                try? FileManager.default.removeItem(at: imagesDir.appendingPathComponent("plan_\(id).png"))
+            }
+            throw error
         }
         DispatchQueue.main.async { self.reload() }
         return id
